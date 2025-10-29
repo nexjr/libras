@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Tradutor de LIBRAS em Tempo Real</title>
+    
+    <script src="./libs/camera_utils.js"></script>
+    <script src="./libs/control_utils.js"></script>
+    <script src="./libs/drawing_utils.js"></script>
+    <script src="./libs/holistic.js"></script>
+
+    <script src="./libs/tf.min.js"></script>
+
+    <style>
+        body {
+            font-family: sans-serif;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 20px;
+            background-color: #282c34;
+            color: white;
+            min-height: 100vh;
+        }
+        .container {
+            position: relative;
+            width: 640px;
+            height: 480px;
+            margin-top: 20px;
+        }
+        #webcam, #canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            border-radius: 8px;
+        }
+        #webcam { transform: rotateY(180deg); }
+        #canvas { transform: rotateY(180deg); }
+        
+        button {
+            font-size: 1.2rem;
+            padding: 12px 20px;
+            border-radius: 5px;
+            border: none;
+            background-color: #61afef;
+            color: white;
+            cursor: pointer;
+            margin-top: 10px;
+        }
+        button:disabled {
+            background-color: #555;
+            cursor: not-allowed;
+        }
+
+        /* Onde o resultado aparece */
+        #resultado {
+            margin-top: 20px;
+            font-size: 3rem;
+            font-weight: bold;
+            color: #98c379; /* Verde */
+            height: 60px;
+            text-align: center;
+        }
+    </style>
+</head>
+<body>
+
+    <h1>Tradutor de LIBRAS em Tempo Real</h1>
+
+    <button id="iniciarCameraBtn">Iniciar Câmera</button>
+    
+    <div id="resultado">Aguardando...</div>
+
+    <div class="container">
+        <video id="webcam" autoplay playsinline></video>
+        <canvas id="canvas" width="640" height="480"></canvas>
+    </div>
+
+    <script type="module">
+        // --- Referências do DOM ---
+        const videoElement = document.getElementById('webcam');
+        const canvasElement = document.getElementById('canvas');
+        const canvasCtx = canvasElement.getContext('2d');
+        const iniciarCameraBtn = document.getElementById('iniciarCameraBtn');
+        const resultadoEl = document.getElementById('resultado');
+
+        // --- Configurações do Modelo ---
+        const ACOES = ["Deus", "Jesus", "Oracao", "Neutro"];
+        const SEQUENCE_LENGTH = 90; // 90 frames = 3 segundos
+        const FEATURE_COUNT = 1662; // 1662 pontos-chave por frame
+        const MODEL_URL = './modelo_web_v2/modelo_v2.json';
+             // --- Variáveis de Estado ---
+        let model; // O modelo de IA carregado
+        let sequencia = []; // O array de 90 frames
+        let previsaoAtual = "Aguardando...";
+        
+        // --- Lógica Principal de Previsão ---
+
+        // Função chamada a cada frame do vídeo
+        async function onResults(results) {
+            // Desenha o esqueleto (visual)
+            canvasCtx.save();
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+            canvasCtx.drawImage(results.image, 0, 0, canvasElement.width, canvasElement.height);
+            // Desenha os pontos-chave (opcional, mas bom para debug)
+            drawConnectors(canvasCtx, results.poseLandmarks, POSE_CONNECTIONS, { color: '#00FF00', lineWidth: 4 });
+            drawLandmarks(canvasCtx, results.poseLandmarks, { color: '#FF0000', lineWidth: 2 });
+            drawConnectors(canvasCtx, results.leftHandLandmarks, HAND_CONNECTIONS, { color: '#CC0000', lineWidth: 5 });
+            drawLandmarks(canvasCtx, results.leftHandLandmarks, { color: '#00FF00', lineWidth: 2 });
+            drawConnectors(canvasCtx, results.rightHandLandmarks, HAND_CONNECTIONS, { color: '#00CC00', lineWidth: 5 });
+            drawLandmarks(canvasCtx, results.rightHandLandmarks, { color: '#FF0000', lineWidth: 2 });
+            canvasCtx.restore();
+
+            // 1. Extrai os pontos-chave do frame atual
+            const dadosFrame = extrairPontosChave(results);
+            
+            // 2. Adiciona o frame à sequência
+            sequencia.push(dadosFrame);
+
+            // 3. Mantém a sequência com exatamente 90 frames (janela deslizante)
+            // Remove o frame mais antigo (o primeiro do array)
+            if (sequencia.length > SEQUENCE_LENGTH) {
+                sequencia.shift(); 
+            }
+
+            // 4. Faz a previsão QUANDO a sequência estiver cheia
+            if (sequencia.length === SEQUENCE_LENGTH && model) {
+                // O modelo espera os dados num formato específico (Tensor)
+                // [1, 90, 1662] -> 1 amostra, 90 frames, 1662 features
+                const tensor = tf.tensor([sequencia]); 
+
+                // Faz a previsão!
+                const previsoes = model.predict(tensor);
+                
+                // Converte o resultado (tensor) de volta para um array JS
+                const dadosPrevisao = await previsoes.data();
+
+                // Limpa os tensores da memória
+                tensor.dispose();
+                previsoes.dispose();
+
+                // Encontra a classe com a maior probabilidade
+                // 'dadosPrevisao' será algo como [0.1, 0.8, 0.05, 0.05]
+                const indiceMax = dadosPrevisao.indexOf(Math.max(...dadosPrevisao));
+                const acaoPrevista = ACOES[indiceMax];
+                const confianca = dadosPrevisao[indiceMax];
+
+                // Define um "limite de confiança"
+                // Só mostra a palavra se tiver certeza (ex: > 70%)
+                if (confianca > 0.7) {
+                    previsaoAtual = acaoPrevista;
+                }
+                
+                // Atualiza o texto na tela
+                resultadoEl.innerText = previsaoAtual;
+            }
+        }
+
+        // --- Configuração do MediaPipe e Câmera ---
+        const holistic = new Holistic({locateFile: (file) => {
+            // Esta função 'switch' "traduz" os nomes de ficheiros antigos para os novos
+            switch (file) {
+                case 'holistic.binary.wasm':
+                    // Se ele pedir o .wasm antigo, entregue o .wasm novo
+                    return './libs/holistic_solution_wasm_bin.wasm';
+                case 'holistic_solution.binary.glsl':
+                    // Se ele pedir o .glsl antigo (que não existe mais), entregue o .data
+                    return './libs/holistic_solution_packed_assets.data';
+                default:
+                    // Para todos os outros ficheiros (como o .js), use o nome normal
+                    return `./libs/${file}`;
+            }
+        }});
+        holistic.setOptions({
+            modelComplexity: 1,
+            smoothLandmarks: true,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+
+        holistic.onResults(onResults);
+
+        const camera = new Camera(videoElement, {
+            onFrame: async () => {
+                await holistic.send({image: videoElement});
+            },
+            width: 640,
+            height: 480
+        });
+
+        // --- Funções Auxiliares ---
+
+        // Exatamente a mesma função do Coletor de Dados
+        function extrairPontosChave(results) {
+            if (!results.poseLandmarks) {
+                return Array(FEATURE_COUNT).fill(0); // Retorna um frame "vazio"
+            }
+            const pose = results.poseLandmarks.map(l => [l.x, l.y, l.z, l.visibility]).flat();
+            const face = results.faceLandmarks ? results.faceLandmarks.map(l => [l.x, l.y, l.z]).flat() : Array(468 * 3).fill(0);
+            const maoEsq = results.leftHandLandmarks ? results.leftHandLandmarks.map(l => [l.x, l.y, l.z]).flat() : Array(21 * 3).fill(0);
+            const maoDir = results.rightHandLandmarks ? results.rightHandLandmarks.map(l => [l.x, l.y, l.z]).flat() : Array(21 * 3).fill(0);
+            return [...pose, ...face, ...maoEsq, ...maoDir];
+        }
+
+        // Função para carregar o modelo de IA
+        async function carregarModelo() {
+            resultadoEl.innerText = "Carregando modelo...";
+            try {
+                // Carrega o modelo de IA da pasta
+                model = await tf.loadLayersModel(MODEL_URL);
+                
+                // "Aquece" o modelo (faz uma previsão falsa para otimizar)
+                const tensorVazio = tf.zeros([1, SEQUENCE_LENGTH, FEATURE_COUNT]);
+                model.predict(tensorVazio).dispose();
+                tensorVazio.dispose();
+                
+                resultadoEl.innerText = "Modelo carregado. Pronto para iniciar.";
+                iniciarCameraBtn.disabled = false;
+
+            } catch (err) {
+                console.error(err);
+                resultadoEl.innerText = "Erro ao carregar o modelo.";
+            }
+        }
+
+        // --- Eventos de Início ---
+        iniciarCameraBtn.onclick = () => {
+            camera.start();
+            iniciarCameraBtn.disabled = true;
+            iniciarCameraBtn.innerText = "Câmera Ativa";
+            resultadoEl.innerText = "Coletando 3s de dados...";
+        };
+
+        // Carrega o modelo de IA assim que a página abre
+        iniciarCameraBtn.disabled = true;
+        carregarModelo();
+
+    </script>
+</body>
+</html>
